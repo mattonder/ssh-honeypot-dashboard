@@ -1,0 +1,46 @@
+# systemd service for the Cowrie SSH honeypot.
+# Install to /etc/systemd/system/cowrie.service
+#
+# Why: started by hand, Cowrie stops for good if the VM reboots (Google can
+# restart VMs for maintenance). As a service it starts at boot and restarts
+# within 5 seconds if it ever crashes.
+#
+# Cowrie install layout this file expects (pip install of Cowrie 3.x):
+#   /home/cowrie/honeypot              state directory (etc/, var/)
+#   /home/cowrie/honeypot/cowrie-env   Python virtual environment
+# Read Cowrie's own output with: journalctl -u cowrie
+
+[Unit]
+Description=Cowrie SSH honeypot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Never run as root. Cowrie itself refuses to.
+User=cowrie
+Group=cowrie
+WorkingDirectory=/home/cowrie/honeypot
+
+# COWRIE_STDOUT=yes makes "cowrie start" stay in the foreground and log to
+# the journal, which is what systemd expects. Cowrie still writes
+# var/log/cowrie/cowrie.json, which the forwarder reads.
+Environment=COWRIE_STDOUT=yes
+# "cowrie start" launches twistd by searching PATH, so the virtual
+# environment's bin folder must come first. Found while testing.
+Environment=PATH=/home/cowrie/honeypot/cowrie-env/bin:/usr/bin:/bin
+
+ExecStart=/home/cowrie/honeypot/cowrie-env/bin/cowrie start
+Restart=always
+RestartSec=5
+
+# Hardening: Cowrie faces the internet, so limit what it could touch if an
+# attacker ever found a bug in it. The OS is read only to it; it may write
+# only inside its own honeypot folder.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/cowrie/honeypot
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

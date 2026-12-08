@@ -1,0 +1,31 @@
+# systemd service for the honeypot forwarder.
+# Install to /etc/systemd/system/honeypot-forwarder.service
+#
+# systemd starts the forwarder at boot, restarts it if it crashes, and sends
+# its output to the journal (read it with: journalctl -u honeypot-forwarder).
+
+[Unit]
+Description=Forward Cowrie honeypot events to Pub/Sub
+# Wait for networking so the first publish does not fail.
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Run as the unprivileged cowrie user, which owns the log file. Never root.
+User=cowrie
+Group=cowrie
+ExecStart=/usr/bin/python3 /opt/honeypot-forwarder/honeypot_forwarder.py
+Restart=always
+RestartSec=5
+
+# Hardening: limit what this process could do even if something went wrong.
+# No privilege escalation, the whole OS is read only to it, and home
+# directories are read only except the one folder where it saves its position.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/cowrie/honeypot/var/lib/cowrie
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
