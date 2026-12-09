@@ -168,6 +168,21 @@ bq query --use_legacy_sql=false 'SELECT event_time, event_type, src_ip, country,
 
 Note: `dst_port` shows 2222, the port after the redirect, not 22.
 
+## Screenshots
+
+### Infrastructure and security
+![Isolated VPC; port 22 open to Cowrie, admin ports only through IAP](docs/screenshots/network-and-firewall.png)
+![Honeypot VM and one service account per component](docs/screenshots/vm-and-service-accounts.png)
+
+### Honeypot running
+![Port 22 answers with Cowrie's fake SSH banner](docs/screenshots/port-22-is-cowrie.png)
+![Cowrie and forwarder running; real SSH on 22222; port 22 redirected to Cowrie](docs/screenshots/honeypot-health-check.png)
+![Demo attack against our own honeypot](docs/screenshots/demo-attack-run.png)
+
+### Attack data in BigQuery
+![Events collected by type](docs/screenshots/bigquery-event-counts.png)
+![Real attackers by country](docs/screenshots/bigquery-attackers-by-country.png)
+
 ## What has been built so far
 
 The project, network, firewall and VM are set up with a $25 budget alert and least privilege service accounts (see `docs/setup.md`). The data pipeline is complete: Pub/Sub topic, processing function with geolocation, and BigQuery table, all with permissions limited to what each piece needs (see `pipeline/PIPELINE_SETUP.md`). Cowrie is installed and running as an unprivileged user, real SSH has moved to port 22222 behind IAP, a forwarder sends Cowrie's events to Pub/Sub, both run as services that restart on their own, and the honeypot has been open to the internet since December 8. A first version of the Flask dashboard reads from BigQuery or sample data.
