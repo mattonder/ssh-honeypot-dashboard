@@ -1,4 +1,4 @@
-<!DOCTYPE html>
+!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
@@ -118,7 +118,9 @@
     {% for title, column, entries in [
       ("Login Attempts Over Time", "Hour (UTC)", hourly_attempts),
       ("Countries by Login Attempt Count", "Country", top_countries),
-      ("Top Source IPs", "Source IP", top_ips)
+      ("Top Source IPs", "Source IP", top_ips),
+      ("Top Attempted Usernames", "Username", top_usernames),
+      ("Top Attempted Passwords", "Masked Password", top_passwords)
     ] %}
       <section class="panel" aria-labelledby="panel-{{ loop.index }}">
         <h2 id="panel-{{ loop.index }}">{{ title }}</h2>
@@ -133,7 +135,10 @@
               </thead>
               <tbody>
                 {% for name, count in entries %}
-                  <tr><td>{{ name }}</td><td>{{ count }}</td></tr>
+                  <tr>
+                    <td>{{ name }}</td>
+                    <td>{{ count }}</td>
+                  </tr>
                 {% endfor %}
               </tbody>
             </table>
@@ -148,11 +153,14 @@
   </main>
 
   {% if map_countries %}
+    <script type="application/json" id="world-map-data">
+      {{ map_countries | tojson }}
+    </script>
     <script src="https://cdn.plot.ly/plotly-3.0.1.min.js"></script>
     <script>
       (() => {
         const map = document.getElementById("world-map");
-        const entries = Object.entries({{ map_countries | tojson }});
+        const mapData = document.getElementById("world-map-data");
 
         const showMapError = () => {
           map.textContent = "The world map could not load. Country counts are available in the table below.";
@@ -162,6 +170,8 @@
           showMapError();
           return;
         }
+
+        const entries = Object.entries(JSON.parse(mapData.textContent));
 
         Plotly.newPlot(
           map,
