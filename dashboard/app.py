@@ -16,11 +16,13 @@ SELECT
   event_type,
   NULLIF(TRIM(country), '') AS country,
   NULLIF(TRIM(src_ip), '') AS src_ip,
+  NULLIF(TRIM(username), '') AS username,
+  NULLIF(password, '') AS password,
   COUNT(*) AS attempts
 FROM `cis437-cyberstudents-honeypot.honeypot_data.cowrie_events`
 WHERE event_time >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY)
   AND event_type IN ('cowrie.login.failed', 'cowrie.login.success')
-GROUP BY 1, 2, 3, 4
+GROUP BY hour_utc, event_type, country, src_ip, username, password
 """
 
 
@@ -34,6 +36,8 @@ def load_sample_rows():
                 "event_type": event["event_type"],
                 "country": event.get("country"),
                 "src_ip": event.get("src_ip"),
+                "username": (event.get("username") or "").strip(),
+                "password": event.get("password"),
                 "attempts": 1,
             }
 
@@ -53,6 +57,8 @@ def dashboard():
     hourly = Counter()
     countries = Counter()
     source_ips = Counter()
+    usernames = Counter()
+    passwords = Counter()
     total = failed = 0
 
     for row in rows:
@@ -66,6 +72,15 @@ def dashboard():
             countries[row["country"]] += count
         if row["src_ip"]:
             source_ips[row["src_ip"]] += count
+        if row["username"]:
+            usernames[row["username"]] += count
+        if row["password"]:
+            passwords[row["password"]] += count
+
+    top_passwords = [
+        (f"Masked password #{rank}", count)
+        for rank, (_, count) in enumerate(passwords.most_common(10), start=1)
+    ]
 
     return render_template(
         "index.html",
@@ -78,4 +93,6 @@ def dashboard():
         top_countries=countries.most_common(10),
         map_countries=dict(countries),
         top_ips=source_ips.most_common(10),
+        top_usernames=usernames.most_common(10),
+        top_passwords=top_passwords,
     )
