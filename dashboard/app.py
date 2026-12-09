@@ -76,5 +76,6 @@ def dashboard():
         unique_ips=len(source_ips),
         hourly_attempts=sorted(hourly.items()),
         top_countries=countries.most_common(10),
+        map_countries=dict(countries),
         top_ips=source_ips.most_common(10),
     )
