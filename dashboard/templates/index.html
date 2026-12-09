@@ -59,6 +59,10 @@
       margin-top: 25px;
     }
 
+    #world-map {
+      width: 100%;
+    }
+
     .table-scroll {
       overflow-x: auto;
     }
@@ -102,6 +106,15 @@
       </div>
     </section>
 
+    <section class="panel" aria-labelledby="world-map-heading">
+      <h2 id="world-map-heading">SSH Login Attempts by Country</h2>
+      {% if map_countries %}
+        <div id="world-map"></div>
+      {% else %}
+        <p>No country data is available for these attempts.</p>
+      {% endif %}
+    </section>
+
     {% for title, column, entries in [
       ("Login Attempts Over Time", "Hour (UTC)", hourly_attempts),
       ("Countries by Login Attempt Count", "Country", top_countries),
@@ -133,5 +146,53 @@
       </section>
     {% endfor %}
   </main>
+
+  {% if map_countries %}
+    <script src="https://cdn.plot.ly/plotly-3.0.1.min.js"></script>
+    <script>
+      (() => {
+        const map = document.getElementById("world-map");
+        const entries = Object.entries({{ map_countries | tojson }});
+
+        const showMapError = () => {
+          map.textContent = "The world map could not load. Country counts are available in the table below.";
+        };
+
+        if (!window.Plotly) {
+          showMapError();
+          return;
+        }
+
+        Plotly.newPlot(
+          map,
+          [{
+            type: "choropleth",
+            locationmode: "country names",
+            locations: entries.map(([country]) => country),
+            z: entries.map(([, attempts]) => attempts),
+            colorscale: "Blues",
+            colorbar: { title: { text: "Attempts" } },
+            hovertemplate: "%{location}: %{z} login attempts<extra></extra>"
+          }],
+          {
+            height: 420,
+            paper_bgcolor: "#1e293b",
+            font: { color: "#f8fafc" },
+            margin: { t: 10, r: 10, b: 10, l: 10 },
+            geo: {
+              scope: "world",
+              fitbounds: false,
+              bgcolor: "#1e293b",
+              showland: true,
+              landcolor: "#334155",
+              showcountries: true,
+              countrycolor: "#64748b"
+            }
+          },
+          { responsive: true, displayModeBar: false }
+        ).catch(showMapError);
+      })();
+    </script>
+  {% endif %}
 </body>
 </html>
