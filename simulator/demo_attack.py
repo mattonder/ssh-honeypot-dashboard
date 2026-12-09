@@ -5,9 +5,10 @@ demo_attack.py: a safe, scripted "attack" on OUR OWN honeypot for the live demo.
 What it does:
   1. Tries a handful of common username/password pairs that bots really use.
      Each try is a separate SSH connection, the way real bots behave.
-     Cowrie rejects most of them -> cowrie.login.failed rows.
+     Rejected tries -> cowrie.login.failed rows; accepted ones ->
+     cowrie.login.success rows.
   2. Logs in once with a password Cowrie accepts -> cowrie.login.success row.
-  3. Runs a few harmless reconnaissance commands in Cowrie's FAKE shell
+  3. Types a few harmless reconnaissance commands into Cowrie's FAKE shell
      -> cowrie.command.input rows. Nothing runs on a real system.
 
 The events then travel the normal path: Cowrie -> forwarder -> Pub/Sub ->
@@ -39,9 +40,10 @@ ZONE = "us-central1-a"
 VM_NAME = "honeypot-vm"
 PORT = 22  # the honeypot port; never the real admin port 22222
 
-# Real-world bot favorites. Cowrie's default user database rejects root with
-# "root" or "123456", and rejects users that don't exist.
-FAILED_TRIES = [
+# Real-world bot favorites. Cowrie rejects root with "root" or "123456";
+# depending on its user database it may let the other usernames in, which is
+# fine: that is exactly what a honeypot is for.
+PASSWORD_TRIES = [
     ("root", "123456"),
     ("root", "root"),
     ("admin", "admin"),
@@ -113,30 +115,46 @@ def try_login(host, user, password):
         t.close()
 
 
+def read_available(chan, wait):
+    """Collect whatever the fake shell sends within `wait` seconds."""
+    out = b""
+    end = time.time() + wait
+    while time.time() < end:
+        if chan.recv_ready():
+            out += chan.recv(4096)
+        else:
+            time.sleep(0.1)
+    return out.decode(errors="replace")
+
+
 def run_session(host, delay):
-    """Log in with the demo password and run each command in the fake shell."""
+    """Log in with the demo password and type each command into the fake shell.
+
+    Uses an interactive shell (like a person or bot typing), which is how most
+    real attackers use Cowrie. Each command is logged as cowrie.command.input.
+    """
     t = open_transport(host)
     try:
         t.auth_password(DEMO_USER, DEMO_PASSWORD)
         print(f"  [+] {DEMO_USER + ' / ' + DEMO_PASSWORD:<22}  ACCEPTED (fake shell)")
+        chan = t.open_session()
+        chan.get_pty(term="xterm", width=120, height=40)
+        chan.invoke_shell()
+        read_available(chan, 2)  # skip the login banner and first prompt
         for cmd in COMMANDS:
             time.sleep(delay)
-            chan = t.open_session()
-            chan.settimeout(15)
-            chan.exec_command(cmd)
-            output = b""
-            try:
-                while True:
-                    chunk = chan.recv(4096)
-                    if not chunk:
-                        break
-                    output += chunk
-            except Exception:
-                pass  # timeout: show whatever arrived
-            chan.close()
-            first = output.decode(errors="replace").strip().splitlines()
-            preview = first[0][:70] if first else "(no output)"
+            chan.send(cmd + "\n")
+            output = read_available(chan, 2)
+            # Drop the echoed command and the prompt; keep the first real line.
+            lines = [
+                ln.strip() for ln in output.replace("\r", "").splitlines()
+                if ln.strip() and cmd not in ln and not ln.rstrip().endswith(("#", "$"))
+            ]
+            preview = lines[0][:70] if lines else "(no output)"
             print(f"      $ {cmd}\n        {preview}")
+        chan.send("exit\n")
+        time.sleep(0.5)
+        chan.close()
     finally:
         t.close()
 
@@ -151,7 +169,7 @@ def main():
 
     if args.dry_run:
         print(f"Target: {VM_NAME} port {PORT} (IP looked up with gcloud at run time)")
-        print("Failed logins:", ", ".join(f"{u}/{pw}" for u, pw in FAILED_TRIES))
+        print("Password tries:", ", ".join(f"{u}/{pw}" for u, pw in PASSWORD_TRIES))
         print(f"Successful login: {DEMO_USER}/{DEMO_PASSWORD}")
         print("Commands:", "; ".join(COMMANDS))
         return
@@ -166,13 +184,14 @@ def main():
 
     for r in range(1, args.rounds + 1):
         print(f"Round {r} of {args.rounds}")
-        for user, password in FAILED_TRIES:
+        for user, password in PASSWORD_TRIES:
             try:
                 ok = try_login(host, user, password)
                 status = "ACCEPTED" if ok else "rejected"
             except Exception as e:
                 status = f"error: {e}"
-            print(f"  [-] {user + ' / ' + password:<22}  {status}")
+            mark = "+" if status == "ACCEPTED" else "-"
+            print(f"  [{mark}] {user + ' / ' + password:<22}  {status}")
             time.sleep(args.delay)
         try:
             run_session(host, args.delay)
