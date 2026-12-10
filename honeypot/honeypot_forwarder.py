@@ -9,7 +9,7 @@ Where this fits in the project:
       -> Pub/Sub triggers the process-honeypot-event function
       -> the function geolocates the IP and writes a row to BigQuery
 
-Design choices (so the team can explain them):
+Design choices:
   1. Standard library only. No pip install is needed on the VM, which means
      fewer things to break. We call the Pub/Sub REST API directly with urllib.
   2. Authentication uses the VM's own service account (honeypot-vm). We ask
@@ -23,10 +23,6 @@ Design choices (so the team can explain them):
   4. The script remembers how far it has read (STATE_PATH), so a restart
      does not resend old events, and it notices Cowrie's daily log rotation.
 
-Run it with DRY_RUN=1 to print what WOULD be published without contacting
-Google. That is how we tested it before installing it.
-
-AI use: written with help from Claude (Anthropic), reviewed and tested by the team.
 """
 
 import base64
