@@ -203,7 +203,6 @@ In simple words:
 * Cowrie, the forwarder, Pub/Sub, the function and BigQuery were tested with a real SSH session: the connection, the login and four commands arrived in BigQuery with location data.
 
 **Left to do:**
-* Ben: create the dashboard service account and grant its two read roles; write the attack demo script in `simulator/`; teardown after grading.
 * Brenda: add the world map and top usernames and passwords; add a Procfile; deploy the dashboard to Cloud Run; dashboard screenshots.
 * Matt: delete test rows from BigQuery; update `pipeline/PIPELINE_SETUP.md`.
 * Everyone: architecture diagram image, screenshots in this README, presentation and demo rehearsal.
