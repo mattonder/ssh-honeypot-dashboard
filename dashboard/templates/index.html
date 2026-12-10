@@ -1,5 +1,10 @@
-!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="en">
+{#
+  Page template for the dashboard. Flask fills in the parts in double braces
+  with values from app.py. Notes like this one are removed before the page is
+  sent, so viewers never see them.
+#}
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -87,6 +92,7 @@
       <p class="status">{{ data_label }}</p>
     </header>
 
+    {# Summary cards: the four headline numbers #}
     <section class="cards" aria-label="SSH activity summary">
       <div class="card">
         <h2>Total SSH Login Attempts</h2>
@@ -106,6 +112,7 @@
       </div>
     </section>
 
+    {# World map: an empty box that the Plotly script at the bottom draws into #}
     <section class="panel" aria-labelledby="world-map-heading">
       <h2 id="world-map-heading">SSH Login Attempts by Country</h2>
       {% if map_countries %}
@@ -115,6 +122,7 @@
       {% endif %}
     </section>
 
+    {# One loop builds all five tables, because they share the same two column layout #}
     {% for title, column, entries in [
       ("Login Attempts Over Time", "Hour (UTC)", hourly_attempts),
       ("Countries by Login Attempt Count", "Country", top_countries),
@@ -153,6 +161,8 @@
   </main>
 
   {% if map_countries %}
+    {# Country totals as JSON. tojson escapes the text, so data sent by an
+       attacker can never run as code in the viewer's browser. #}
     <script type="application/json" id="world-map-data">
       {{ map_countries | tojson }}
     </script>
@@ -162,6 +172,7 @@
         const map = document.getElementById("world-map");
         const mapData = document.getElementById("world-map-data");
 
+        // If Plotly cannot load, show a message. The tables still work.
         const showMapError = () => {
           map.textContent = "The world map could not load. Country counts are available in the table below.";
         };
@@ -171,8 +182,10 @@
           return;
         }
 
+        // Turn {"France": 10} into [["France", 10]] so Plotly can use it.
         const entries = Object.entries(JSON.parse(mapData.textContent));
 
+        // Choropleth: a map where each country is colored by its number of attempts.
         Plotly.newPlot(
           map,
           [{

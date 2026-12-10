@@ -1,222 +1,309 @@
 # SSH Honeypot Dashboard
 
-A deliberately exposed SSH server on Google Cloud that records real attacks from the internet and shows them on a live dashboard: who is attacking, from which countries, and which usernames, passwords and commands they try.
+A deliberately exposed fake SSH server on Google Cloud that records real attacks from the internet and shows them on a live dashboard.
 
-GVSU CIS 437 Cloud Computing Term Project, Fall 2026.
-Team: Ben, Matt, Brenda.
+**Course:** GVSU CIS 437 Cloud Computing, Term Project, Fall 2026
+**Team:** Ben, Matt, Brenda
+
+Contents: [What it does](#what-the-project-does) · [Architecture](#architecture) · [Cloud services](#cloud-services) · [How they interact](#how-the-services-interact) · [Security](#security-design) · [Screenshots](#screenshots) · [Setup and deployment](#setup-and-deployment) · [Running it](#using-and-checking-the-application) · [Contributions](#team-contributions) · [Credits](#credits-and-ai-use) · [Teardown](#teardown)
 
 ## What the project does
 
-Automated bots constantly scan the internet for SSH servers and try to log in with common passwords. We run a honeypot: a fake SSH server called Cowrie that looks real to attackers but runs nothing they type. Every connection, login attempt and command is recorded, streamed through a cloud pipeline, located on a map by IP address, stored in BigQuery, and displayed on a web dashboard within seconds.
+Automated bots constantly scan the internet for SSH servers and try to log in with common passwords. Most server owners never see who is trying or what they would do once inside.
+
+Our project makes that visible. We run Cowrie, a fake SSH server that looks real to attackers but never runs anything they type. Every connection, login attempt and command is recorded, sent through a cloud pipeline, matched to a location by IP address, stored in BigQuery, and shown on a web dashboard.
+
+**Results so far:** the honeypot went live on December 8, 2026 at 20:25 UTC, and the first real scanner connected within one minute. By midday on December 10 it had recorded more than 22,500 events from 143 IP addresses, including more than 4,200 login attempts. These counts include a small number of our own tests.
 
 ## Architecture
 
-```
-Attacker on the internet
-   │  SSH to port 22 (firewall rule hp-allow-honeypot-ssh)
-   ▼
-honeypot-vm  (Compute Engine, isolated network honeypot-vpc)
-   │  iptables redirects port 22 to port 2222
-   ▼
-Cowrie fake SSH server (port 2222, user cowrie)
-   │  writes one JSON line per event to cowrie.json
-   ▼
-honeypot_forwarder.py (reads new lines, keeps useful events)
-   │  publishes with the VM's own service account
-   ▼
-Pub/Sub topic honeypot-events
-   │  triggers once per message
-   ▼
-Cloud Run function process-honeypot-event
-   │  parses the event, looks up the IP location on ip-api.com
-   ▼
-BigQuery table honeypot_data.cowrie_events
-   │  queried by
-   ▼
-Cloud Run service honeypot-dashboard  ◀  Viewer's web browser
-```
+![Architecture diagram: cloud services, components, users and data flow](docs/architecture.png)
 
-Administrators never use port 22. Real SSH runs on port 22222 and is reachable only through Google's Identity Aware Proxy (IAP).
+## Cloud services
 
-## Cloud services and their roles
+Five services form one pipeline. Each has a job the others depend on.
 
-1. **Compute Engine** runs the honeypot VM (`honeypot-vm`, Debian 12, machine type `e2-small`) with Cowrie and the log forwarder.
-2. **Pub/Sub** decouples the VM from processing. The forwarder publishes each event to topic `honeypot-events`, so the VM never needs access to the database.
-3. **Cloud Run functions** run `process-honeypot-event` for every message: it parses the Cowrie JSON, adds country, city, latitude and longitude, and inserts a row into BigQuery.
-4. **BigQuery** stores every event in table `honeypot_data.cowrie_events`, partitioned by day, and answers the dashboard's queries.
-5. **Cloud Run** hosts the Flask dashboard that reads from BigQuery.
+| Service | Role in the project | Why we chose it |
+|---|---|---|
+| **1. Compute Engine** (computing) | Runs the VM `honeypot-vm` with Cowrie and our log forwarder | A honeypot must listen on port 22 all the time and needs control of the operating system. Serverless products do not offer that. |
+| **2. Pub/Sub** (messaging) | Receives every event on the topic `honeypot-events` | Separates the exposed VM from everything else. It absorbs bursts of attacks, and the VM never needs database access. |
+| **3. Cloud Run functions** (computing) | `process-honeypot-event` parses each event, adds country, city and coordinates, and saves it | Runs only when an event arrives, scales with the number of attacks, and leaves no server to maintain. |
+| **4. BigQuery** (storage) | Stores all events in `honeypot_data.cowrie_events`, partitioned by day | Built for counting and grouping many rows, which is exactly what a dashboard needs. No database server to run. |
+| **5. Cloud Run** (computing) | Hosts the Flask dashboard | Gives a public HTTPS address from source code and scales to zero when nobody is looking. |
 
-Supporting services used but not counted toward the four: IAM (one service account per component), VPC and firewall rules, Identity Aware Proxy, Cloud Shell, Cloud Logging.
+Supporting services, not counted above: IAM, VPC, firewall rules, Identity Aware Proxy (IAP), Cloud Shell, Cloud Build and Cloud Logging.
 
-## How the services work together
+**How the cloud improves the design:**
+* **Scaling:** an attack burst creates more messages, and the function scales up to a limit we set. Nothing needs resizing by hand.
+* **Isolation:** an exposed server on a home or school network would put other machines at risk. Here it sits alone in its own project and network.
+* **Separate identities:** each part has its own service account, so breaking into one part does not open the others.
+* **Cost:** only the small VM runs all the time. Everything else costs nothing, or nearly nothing, when idle.
+
+## How the services interact
 
 1. An attacker connects to the VM's public IP on port 22. Linux redirects the connection to Cowrie on port 2222.
-2. Cowrie pretends to be a Debian server, accepts or rejects logins, fakes a shell, and logs every action to `cowrie.json`.
-3. The forwarder follows that file and publishes connections, logins, commands and downloads to Pub/Sub. Protocol detail events stay on the VM to save cost.
-4. Pub/Sub triggers the function, which geolocates the attacker's IP and writes one row to BigQuery. Geolocation results are cached per IP, and a failed lookup still writes the row with empty location fields.
-5. The dashboard queries BigQuery and shows totals, top countries, top IPs and attempts over time.
+2. Cowrie accepts or rejects the login, fakes a shell, and writes each action as one JSON line to `cowrie.json`.
+3. `honeypot_forwarder.py` follows that file and publishes connections, logins, commands and downloads to **Pub/Sub**.
+4. Each message triggers the **Cloud Run function**. It looks up the IP address on ip-api.com and inserts one row into **BigQuery**. If the lookup fails, the row is still saved without a location.
+5. When someone opens or refreshes the dashboard, **Cloud Run** queries the last 7 days of logins in BigQuery and shows totals, a world map, attempts per hour, and the top countries, IPs and usernames. Passwords are masked because the page is public.
+
+Our team never uses port 22. The real SSH server is on port 22222 and only reachable through IAP, which checks the person's Google account first.
 
 ## Security design
 
-This is a security project, so the honeypot is built to be attacked safely.
+* **Isolation:** the honeypot has its own Google Cloud project and its own network, `honeypot-vpc`.
+* **Only the fake server is public:** the only rule open to the internet in that network is port 22, which leads to Cowrie.
+* **Least privilege:**
 
-* **Isolation.** Everything lives in its own GCP project and its own VPC, `honeypot-vpc`.
-* **Only the fake server is public.** The only internet facing rule opens port 22, which leads to Cowrie. Real SSH on port 22222 accepts connections only from Google's IAP range (rule `hp-allow-admin-iap`), and IAP admits only Google accounts with permission on the project.
-* **Least privilege service accounts.** Each component has its own identity with only what it needs:
-  * `honeypot-vm` can only publish to topic `honeypot-events`. It cannot list or read anything else in the project.
-  * `honeypot-processor` (the function) can only insert into table `cowrie_events` and is the only account allowed to invoke the function.
-  * `honeypot-dashboard` can only read dataset `honeypot_data` and run queries.
-* **Cowrie runs unprivileged.** It runs as user `cowrie`, never root, inside a systemd sandbox where the operating system is read only and it can write only to its own folder.
-* **No stored keys.** The forwarder gets short lived tokens from the VM's metadata server. No key files exist on the VM or in this repository.
-* **Cost limits.** The function is capped at 3 instances, and a $25 budget alert is set on the project.
-* **We only attack what we own.** Our demo script targets only our own honeypot.
+  | Service account | What it can do |
+  |---|---|
+  | `honeypot-vm` | Publish to the topic `honeypot-events`, nothing else |
+  | `honeypot-processor` | Write to the table `cowrie_events` and invoke the function |
+  | `honeypot-dashboard` | Read the dataset `honeypot_data` and run queries |
+
+* **Cowrie never runs as root:** it runs as the user `cowrie`, and systemd lets it write only to its own folder.
+* **No stored keys:** the code uses short lived tokens from Google. There are no key files on the VM or in this repository.
+* **Cost limits:** the function is capped at 3 instances, the dashboard at 2, and a $25 budget alert is set.
+* **We only attack what we own:** the demo script looks up our VM's address itself and accepts no other target.
+
+## Screenshots
+
+### The dashboard
+![Live dashboard with real attack data](docs/screenshots/dashboard.png)
+
+### Demo attack against our own honeypot
+![Demo attack script output](docs/screenshots/demo-attack-run.png)
+
+### Attack data in BigQuery
+![Events collected by type](docs/screenshots/bigquery-event-counts.png)
+![Attackers by country](docs/screenshots/bigquery-attackers-by-country.png)
+
+### Honeypot running on Compute Engine
+![Port 22 answers with Cowrie's fake SSH banner](docs/screenshots/port-22-is-cowrie.png)
+![Cowrie and forwarder running, real SSH on port 22222](docs/screenshots/honeypot-health-check.png)
+
+### Network and identities
+![Isolated network and firewall rules](docs/screenshots/network-and-firewall.png)
+![VM and one service account per component](docs/screenshots/vm-and-service-accounts.png)
 
 ## Repository structure
 
 ```
-dashboard/        Flask dashboard (app.py, templates/, requirements.txt)
-docs/setup.md     Project, network, firewall and VM setup
-honeypot/         Cowrie service, forwarder and its service
-pipeline/         BigQuery schema, processing function, pipeline setup notes
-sample_data/      Sample events for running the dashboard without BigQuery
-simulator/        Attack demo script
+README.md         This file
+dashboard/        Flask dashboard (app.py, templates/, requirements.txt, Procfile)
+docs/             Architecture diagram and screenshots
+honeypot/         Log forwarder, and service files for Cowrie and the forwarder
+pipeline/         BigQuery table schema and the processing function
+sample_data/      Sample events for running the dashboard without Google Cloud
+simulator/        Demo attack script
 ```
 
 ## Setup and deployment
 
-Project ID `cis437-cyberstudents-honeypot`, region `us-central1`, zone `us-central1-a`. Commands run in Cloud Shell unless marked "on the VM".
+**You need** a Google Cloud project with billing enabled, and the Owner role on it. Run the commands in order in **Cloud Shell**, except where marked **on the VM**. Start every block from the repository folder.
 
-1. **Project, network, firewall and VM:** see `docs/setup.md`.
-2. **Pipeline (topic, table, function):** see `pipeline/PIPELINE_SETUP.md`.
-3. **Honeypot on the VM:**
+### Try the dashboard without Google Cloud
 
-   Connect through IAP. After step 3a, use the port 22222 tunnel shown in "Admin access" instead.
-   ```bash
-   gcloud compute ssh honeypot-vm --zone us-central1-a --tunnel-through-iap
-   ```
+This uses the sample data, so it is the quickest way to see the app:
 
-   3a. Move real SSH to port 22222 (on the VM). Test the new port from a second session before closing the first one.
-   ```bash
-   echo "Port 22222" | sudo tee /etc/ssh/sshd_config.d/10-admin-port.conf
-   sudo sshd -t && sudo systemctl restart ssh
-   ```
-
-   3b. Install Cowrie 3.1.11 as an unprivileged user (on the VM), following the official guide at https://docs.cowrie.org:
-   ```bash
-   sudo apt-get install -y python3-pip python3-venv libssl-dev libffi-dev build-essential libpython3-dev python3-minimal
-   sudo adduser --disabled-password --gecos "" cowrie
-   sudo su - cowrie
-   mkdir ~/honeypot && cd ~/honeypot
-   python3 -m venv cowrie-env && source cowrie-env/bin/activate
-   python -m pip install --upgrade pip && python -m pip install cowrie
-   cowrie init
-   exit
-   ```
-
-   3c. Redirect port 22 to Cowrie and keep the rule after reboot (on the VM):
-   ```bash
-   sudo DEBIAN_FRONTEND=noninteractive apt-get install -y iptables iptables-persistent
-   sudo iptables -t nat -A PREROUTING -p tcp --dport 22 -j REDIRECT --to-port 2222
-   sudo netfilter-persistent save
-   ```
-
-   3d. Allow the VM to publish to the topic:
-   ```bash
-   gcloud pubsub topics add-iam-policy-binding honeypot-events --member="serviceAccount:honeypot-vm@cis437-cyberstudents-honeypot.iam.gserviceaccount.com" --role="roles/pubsub.publisher"
-   ```
-
-   3e. Install Cowrie and the forwarder as services that start at boot (on the VM, after copying the files in `honeypot/` to `/tmp`):
-   ```bash
-   sudo mkdir -p /opt/honeypot-forwarder
-   sudo install -o root -g root -m 755 /tmp/honeypot_forwarder.py /opt/honeypot-forwarder/
-   sudo install -o root -g root -m 644 /tmp/cowrie.service /tmp/honeypot-forwarder.service /etc/systemd/system/
-   sudo systemctl daemon-reload
-   sudo systemctl enable --now cowrie honeypot-forwarder
-   ```
-
-   3f. Open the honeypot to the internet, only after 3a to 3e work:
-   ```bash
-   gcloud compute firewall-rules create hp-allow-honeypot-ssh --network honeypot-vpc --direction INGRESS --allow tcp:22 --source-ranges 0.0.0.0/0 --target-tags honeypot
-   ```
-
-4. **Dashboard:** deploy from `dashboard/` (in progress, see Project status).
-
-## Admin access
-
-Real SSH is on port 22222 and reachable only through IAP:
 ```bash
-gcloud compute start-iap-tunnel honeypot-vm 22222 --local-host-port=localhost:2200 --zone us-central1-a &
-ssh -i ~/.ssh/google_compute_engine -p 2200 $USER@localhost
+cd dashboard
+pip install -r requirements.txt
+flask --app app run
 ```
 
-## Checking that it works
+Then open http://127.0.0.1:5000.
+
+### 1. Project
 
 ```bash
-# Find the honeypot's public IP
-HONEYPOT_IP=$(gcloud compute instances describe honeypot-vm --zone us-central1-a --format="value(networkInterfaces[0].accessConfigs[0].natIP)")
+git clone https://github.com/mattonder/ssh-honeypot-dashboard.git
+cd ssh-honeypot-dashboard
 
-# Cowrie answers with a fake Debian banner
-timeout 5 bash -c "exec 3<>/dev/tcp/$HONEYPOT_IP/22 && head -1 <&3"
+export PROJECT_ID=your-project-id
+gcloud config set project $PROJECT_ID
 
-# Services on the VM (run on the VM)
-sudo systemctl status cowrie honeypot-forwarder --no-pager
-sudo journalctl -u honeypot-forwarder -n 10 --no-pager
+# The code contains our project ID. Replace it with yours in the code files.
+grep -rl cis437-cyberstudents-honeypot --include='*.py' . | xargs sed -i "s/cis437-cyberstudents-honeypot/$PROJECT_ID/g"
 
-# Newest attacks in BigQuery
+gcloud services enable compute.googleapis.com iap.googleapis.com pubsub.googleapis.com run.googleapis.com bigquery.googleapis.com cloudbuild.googleapis.com artifactregistry.googleapis.com cloudfunctions.googleapis.com eventarc.googleapis.com
+```
+
+Also create a budget alert in the console under **Billing**, then **Budgets & alerts**. If Cloud Shell restarts later, run the `export` line again.
+
+### 2. Network, firewall and VM
+
+```bash
+# A separate network, so the honeypot shares nothing with other machines
+gcloud compute networks create honeypot-vpc --subnet-mode=custom
+gcloud compute networks subnets create honeypot-subnet --network=honeypot-vpc --region=us-central1 --range=10.10.0.0/24
+
+# Admin access only from Google's IAP address range
+gcloud compute firewall-rules create hp-allow-admin-iap --network=honeypot-vpc --direction=INGRESS --action=ALLOW --rules=tcp:22,tcp:22222 --source-ranges=35.235.240.0/20 --target-tags=honeypot
+
+# The VM gets its own identity, which starts with no permissions
+gcloud iam service-accounts create honeypot-vm --display-name="Honeypot VM"
+
+gcloud compute instances create honeypot-vm --zone=us-central1-a --machine-type=e2-small --network-interface=subnet=honeypot-subnet --image-family=debian-12 --image-project=debian-cloud --boot-disk-size=20GB --boot-disk-type=pd-standard --service-account=honeypot-vm@$PROJECT_ID.iam.gserviceaccount.com --scopes=cloud-platform --tags=honeypot --shielded-secure-boot
+```
+
+### 3. Pub/Sub and BigQuery
+
+```bash
+gcloud pubsub topics create honeypot-events
+
+# The VM may publish to this one topic and do nothing else
+gcloud pubsub topics add-iam-policy-binding honeypot-events --member="serviceAccount:honeypot-vm@$PROJECT_ID.iam.gserviceaccount.com" --role="roles/pubsub.publisher"
+
+# Dataset, and a table split into one partition per day
+bq --location=us-central1 mk --dataset honeypot_data
+bq mk --table --time_partitioning_field event_time --time_partitioning_type DAY honeypot_data.cowrie_events pipeline/cowrie_events_schema.json
+```
+
+### 4. Processing function
+
+```bash
+gcloud iam service-accounts create honeypot-processor --display-name="Honeypot event processor"
+
+# The function may write to this one table
+bq query --use_legacy_sql=false "GRANT \`roles/bigquery.dataEditor\` ON TABLE \`$PROJECT_ID.honeypot_data.cowrie_events\` TO 'serviceAccount:honeypot-processor@$PROJECT_ID.iam.gserviceaccount.com'"
+
+gcloud functions deploy process-honeypot-event --gen2 --region us-central1 --runtime python312 --source pipeline/process_event --entry-point process_honeypot_event --trigger-topic honeypot-events --service-account honeypot-processor@$PROJECT_ID.iam.gserviceaccount.com --trigger-service-account honeypot-processor@$PROJECT_ID.iam.gserviceaccount.com --memory 256Mi --timeout 60s --max-instances 3
+
+# Let the Pub/Sub trigger call the function
+gcloud run services add-iam-policy-binding process-honeypot-event --region us-central1 --member="serviceAccount:honeypot-processor@$PROJECT_ID.iam.gserviceaccount.com" --role="roles/run.invoker"
+```
+
+### 5. Honeypot on the VM
+
+**a. Copy our files to the VM, then connect:**
+
+```bash
+gcloud compute scp honeypot/honeypot_forwarder.py honeypot/cowrie.service honeypot/honeypot-forwarder.service honeypot-vm:/tmp --zone us-central1-a --tunnel-through-iap
+gcloud compute ssh honeypot-vm --zone us-central1-a --tunnel-through-iap
+```
+
+**b. Move the real SSH server to port 22222 (on the VM):**
+
+```bash
+echo "Port 22222" | sudo tee /etc/ssh/sshd_config.d/10-admin-port.conf
+sudo sshd -t && sudo systemctl restart ssh
+```
+
+Keep this session open. Confirm that you can connect on the new port from a second Cloud Shell tab (see [Admin access](#admin-access)) before you continue, or you could lock yourself out.
+
+**c. Install Cowrie as an unprivileged user (on the VM):**
+
+```bash
+sudo apt-get update
+sudo apt-get install -y python3-pip python3-venv libssl-dev libffi-dev build-essential libpython3-dev python3-minimal
+sudo adduser --disabled-password --gecos "" cowrie
+sudo su - cowrie
+mkdir ~/honeypot && cd ~/honeypot
+python3 -m venv cowrie-env && source cowrie-env/bin/activate
+python -m pip install --upgrade pip && python -m pip install cowrie==3.1.11
+cowrie init
+exit
+```
+
+**d. Send port 22 to Cowrie and start both services (on the VM):**
+
+```bash
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y iptables iptables-persistent
+sudo iptables -t nat -A PREROUTING -p tcp --dport 22 -j REDIRECT --to-port 2222
+sudo netfilter-persistent save
+
+sudo mkdir -p /opt/honeypot-forwarder
+sudo install -o root -g root -m 755 /tmp/honeypot_forwarder.py /opt/honeypot-forwarder/
+sudo install -o root -g root -m 644 /tmp/cowrie.service /tmp/honeypot-forwarder.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now cowrie honeypot-forwarder
+```
+
+**e. Open the honeypot to the internet (Cloud Shell), only after everything above works:**
+
+```bash
+gcloud compute firewall-rules create hp-allow-honeypot-ssh --network honeypot-vpc --direction INGRESS --allow tcp:22 --source-ranges 0.0.0.0/0 --target-tags honeypot
+```
+
+### 6. Dashboard
+
+```bash
+gcloud iam service-accounts create honeypot-dashboard --display-name="Honeypot dashboard (read only)"
+
+# Read the dataset, and run queries
+bq query --use_legacy_sql=false "GRANT \`roles/bigquery.dataViewer\` ON SCHEMA \`$PROJECT_ID.honeypot_data\` TO 'serviceAccount:honeypot-dashboard@$PROJECT_ID.iam.gserviceaccount.com'"
+gcloud projects add-iam-policy-binding $PROJECT_ID --member="serviceAccount:honeypot-dashboard@$PROJECT_ID.iam.gserviceaccount.com" --role="roles/bigquery.jobUser"
+
+gcloud run deploy honeypot-dashboard --source dashboard --region us-central1 --service-account honeypot-dashboard@$PROJECT_ID.iam.gserviceaccount.com --set-env-vars DASHBOARD_DATA_SOURCE=bigquery --max-instances 2 --allow-unauthenticated
+```
+
+The last command prints the dashboard's web address.
+
+## Using and checking the application
+
+**Dashboard address** (refresh the page to see new attacks):
+
+```bash
+gcloud run services describe honeypot-dashboard --region us-central1 --format="value(status.url)"
+```
+
+**Run the demo attack.** It tries six common passwords, logs in once, and types six harmless commands into the fake shell:
+
+```bash
+pip install paramiko
+python3 simulator/demo_attack.py
+```
+
+**See the newest events:**
+
+```bash
 bq query --use_legacy_sql=false 'SELECT event_time, event_type, src_ip, country, username, password FROM honeypot_data.cowrie_events ORDER BY event_time DESC LIMIT 20'
 ```
 
-Note: `dst_port` shows 2222, the port after the redirect, not 22.
+### Admin access
 
-## Screenshots
+```bash
+gcloud compute start-iap-tunnel honeypot-vm 22222 --local-host-port=localhost:2200 --zone us-central1-a &
+sleep 5
+ssh -i ~/.ssh/google_compute_engine -p 2200 $USER@localhost
+```
 
-### Infrastructure and security
-![Isolated VPC; port 22 open to Cowrie, admin ports only through IAP](docs/screenshots/network-and-firewall.png)
-![Honeypot VM and one service account per component](docs/screenshots/vm-and-service-accounts.png)
+### Health check (on the VM)
 
-### Honeypot running
-![Port 22 answers with Cowrie's fake SSH banner](docs/screenshots/port-22-is-cowrie.png)
-![Cowrie and forwarder running; real SSH on 22222; port 22 redirected to Cowrie](docs/screenshots/honeypot-health-check.png)
-![Demo attack against our own honeypot](docs/screenshots/demo-attack-run.png)
+```bash
+sudo systemctl status cowrie honeypot-forwarder --no-pager | grep -E "●|Active"
+sudo journalctl -u honeypot-forwarder -n 5 --no-pager
+```
 
-### Attack data in BigQuery
-![Events collected by type](docs/screenshots/bigquery-event-counts.png)
-![Real attackers by country](docs/screenshots/bigquery-attackers-by-country.png)
+Both services should say `active (running)`. Restart one with `sudo systemctl restart cowrie` or `sudo systemctl restart honeypot-forwarder`.
 
-## What has been built so far
+**Safety:** never open files in `/home/cowrie/honeypot/var/lib/cowrie/downloads`. They may be malware that attackers tried to download.
 
-The project, network, firewall and VM are set up with a $25 budget alert and least privilege service accounts (see `docs/setup.md`). The data pipeline is complete: Pub/Sub topic, processing function with geolocation, and BigQuery table, all with permissions limited to what each piece needs (see `pipeline/PIPELINE_SETUP.md`). Cowrie is installed and running as an unprivileged user, real SSH has moved to port 22222 behind IAP, a forwarder sends Cowrie's events to Pub/Sub, both run as services that restart on their own, and the honeypot has been open to the internet since December 8. A first version of the Flask dashboard reads from BigQuery or sample data.
+**Emergency stop.** This closes the honeypot to the internet within seconds:
 
-In simple words:
-1. A fake server (Cowrie) waits at the front door, port 22, for attackers to walk in. Nothing they type runs for real.
-2. The real login moved to a hidden side door, port 22222, that only our team can reach through Google.
-3. A small program (the forwarder) watches the fake server's log and sends each new attack onto a conveyor belt (Pub/Sub).
-4. At the end of the belt, another small program (the function) looks up where in the world each attacker is and saves the attack in a table (BigQuery).
-5. The dashboard reads that table and shows the attacks on a web page.
-6. Every piece has its own limited identity, so each one can only do its own job.
-7. Everything restarts on its own if the VM reboots or a program crashes.
+```bash
+gcloud compute firewall-rules delete hp-allow-honeypot-ssh
+```
 
-## Project status (December 8, 2026)
+## Team contributions
 
-**Working end to end:**
-* The honeypot went live on December 8 at 20:25 UTC. The first real scanner connected within one minute.
-* Cowrie, the forwarder, Pub/Sub, the function and BigQuery were tested with a real SSH session: the connection, the login and four commands arrived in BigQuery with location data.
+* **Ben:** Google Cloud project, budget alert, isolated network, firewall and VM; demo attack script; infrastructure screenshots.
+* **Matt:** data pipeline (Pub/Sub, processing function, geolocation, BigQuery table); Cowrie setup and log forwarder; documentation.
+* **Brenda:** dashboard web app, including the queries, world map and tables; sample data; Cloud Run deployment.
 
-**Left to do:**
-* Brenda: add the world map and top usernames and passwords; add a Procfile; deploy the dashboard to Cloud Run; dashboard screenshots.
-* Matt: delete test rows from BigQuery; update `pipeline/PIPELINE_SETUP.md`.
-* Everyone: architecture diagram image, screenshots in this README, presentation and demo rehearsal.
+All three members can explain every part of the architecture and code.
 
-## Credits
+## Credits and AI use
 
-* **Cowrie** SSH honeypot by Michel Oosterhof and contributors, BSD 3 Clause license: https://github.com/cowrie/cowrie. Installed from PyPI following the official guide. The systemd service file is our own, because the official example did not match the pip install layout.
-* **ip-api.com** free geolocation service.
-* **AI use:** Claude (Anthropic) was used to review the configuration, design the pipeline and table schema, write and comment the function, forwarder and service files, and draft documentation. All commands were run, tested and verified by the team, and each member can explain every part.
+* **Cowrie** SSH honeypot by Michel Oosterhof and contributors, BSD 3 Clause license: https://github.com/cowrie/cowrie. Installed by following the official guide at https://docs.cowrie.org. The forwarder, pipeline, dashboard, demo script and service files are our own work.
+* **ip-api.com** free geolocation service, and **Plotly** for the world map.
+* **AI use:** Claude (Anthropic) was used to review the configuration, design the pipeline and table schema, write and comment code, draw the architecture diagram, and draft documentation. The team ran, tested and verified the work.
 
 ## Teardown
 
-Run after grading, in this order:
-1. Delete firewall rule `hp-allow-honeypot-ssh`, which closes the honeypot immediately.
-2. Delete `honeypot-vm`.
-3. Delete the dashboard service, function `process-honeypot-event`, topic `honeypot-events` and subscription `honeypot-events-debug`, dataset `honeypot_data`, and the three service accounts.
-4. Delete the unused `default` network, which still has SSH and RDP open to the internet, or shut down the whole project.
+After grading, in this order:
+
+1. Delete the firewall rule `hp-allow-honeypot-ssh`, which closes the honeypot immediately.
+2. Delete `honeypot-vm`, the only resource that costs money all the time.
+3. Delete the Cloud Run service `honeypot-dashboard`, the function `process-honeypot-event`, the topic `honeypot-events`, the dataset `honeypot_data` and the three service accounts. Or shut down the whole project, which removes everything.
