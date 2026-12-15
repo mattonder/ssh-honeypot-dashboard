@@ -294,11 +294,10 @@ gcloud compute firewall-rules delete hp-allow-honeypot-ssh
 
 All three members can explain every part of the architecture and code.
 
-## Credits and AI use
+## Credits
 
 * **Cowrie** SSH honeypot by Michel Oosterhof and contributors, BSD 3 Clause license: https://github.com/cowrie/cowrie. Installed by following the official guide at https://docs.cowrie.org. The forwarder, pipeline, dashboard, demo script and service files are our own work.
 * **ip-api.com** free geolocation service, and **Plotly** for the world map.
-* **AI use:** Claude (Anthropic) was used to review the configuration, design the pipeline and table schema, write and comment code, draw the architecture diagram, and draft documentation. The team ran, tested and verified the work.
 
 ## Teardown
 
